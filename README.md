@@ -1,10 +1,10 @@
 # Investeringsagent
 
 Autonom AI-agent for papirhandel innenfor norsk aksjesparekonto (ASK).
-Analyserer Oslo Børs-aksjer med teknisk, fundamental og sentiment-analyse,
+Analyserer Oslo Børs-aksjer med teknisk, fundamental og sentimentanalyse,
 og tar kjøp/salg-beslutninger via LLM med full begrunnelseslogg.
-Husker porteføljen mellom kjøringer og vurderer daglig om posisjoner skal
-beholdes, selges eller om nye skal åpnes.
+Husker porteføljen mellom kjøringer. Støtter en to-fase daglig kjøring
+(signal om morgenen, fill-sjekk etter børsslutt) som speiler live trading.
 
 ## Kom i gang
 
@@ -29,12 +29,13 @@ cp .env.example .env
 | [Google Gemini](https://aistudio.google.com/app/apikey) | `GOOGLE_API_KEY` | Ja |
 | OpenAI | `OPENAI_API_KEY` | Nei |
 | Mistral | `MISTRAL_API_KEY` | Begrenset |
+| Anthropic | `ANTHROPIC_API_KEY` | Nei |
 
 **Markedsdata (valgfri forbedring):**
 
 | Leverandør | Nøkkel | Hva du får |
 |-----------|--------|-----------|
-| [Financial Modeling Prep](https://financialmodelingprep.com/developer/docs/) | `FMP_API_KEY` | EV/EBITDA, PEG, analytikerkonsensus for US-aksjer |
+| [Financial Modeling Prep](https://financialmodelingprep.com/developer/docs/) | `FMP_API_KEY` | EV/EBITDA, PEG, analytikerkonsensus |
 
 Uten nøkler kjører agenten med HOLD-beslutninger og yfinance-data.
 
@@ -57,7 +58,43 @@ python main.py --status
 python -m pytest tests/ -v
 ```
 
-Skal gi `191 passed`.
+Skal gi `270 passed`.
+
+---
+
+## To-fase daglig kjøring
+
+Agenten er designet for å kjøres i to faser per dag, slik at limitordrer legges
+kl. 09:00 og sjekkes mot faktisk OHLC kl. 17:30:
+
+```bash
+# Morgen (f.eks. 09:00): analyser markedet, kø limitordrer
+python main.py --signal
+
+# Ettermiddag (f.eks. 17:30): sjekk hvilke ordrer som ble fylt
+python main.py --fill-check
+
+# Spesifiser dato eksplisitt (nyttig for testing/replay)
+python main.py --signal --date 2026-04-22
+python main.py --fill-check --date 2026-04-22
+```
+
+### Automatiser med cron (Linux/macOS)
+
+```cron
+# crontab -e
+0 9  * * 1-5  cd /path/to/Investerings_agent && python main.py --signal    >> logs/signal.log 2>&1
+30 17 * * 1-5  cd /path/to/Investerings_agent && python main.py --fill-check >> logs/fill.log 2>&1
+```
+
+### Automatiser med Windows Task Scheduler
+
+```powershell
+# Kjør én gang som administrator:
+powershell -ExecutionPolicy Bypass -File tasks\register_tasks.ps1
+```
+
+Registrerer `InvesteringsagentSignal` (09:00) og `InvesteringsagentFyll` (17:30) man–fre.
 
 ---
 
@@ -70,13 +107,27 @@ Skal gi `191 passed`.
 | 1 | MarketScanner | Henter ~30 Oslo Børs-kandidater filtrert på volum/markedsverdi |
 | 2 | TechnicalAnalyst | RSI, MACD, SMA-trend → bullish/bearish score |
 | 3 | FundamentalAnalyst | P/E, EPS, vekst via OpenBB/FMP → yfinance fallback |
-| 4 | RiskManager | Kelly Criterion posisjonsstørrelse, stop-loss, ASK-compliance |
-| 5 | PortfolioManager | LLM syntetiserer alle signaler → BUY/SELL/HOLD + begrunnelse |
-| 6 | PaperBroker | Simulerer ordre med Nordnet-gebyrer (0.075%, min 25 NOK) og slippage |
-| 7 | Memory | Lagrer handel og læringspunkter i DuckDB |
-| 8 | State | Porteføljetilstand skrives til `reports/portfolio_state.json` |
+| 4 | MacroAnalyst | OBX-regime (bull/sideways/bear) via SMA50/SMA200 |
+| 5 | RiskManager | Kelly Criterion med regime-skalering, stop-loss, ASK-compliance |
+| 6 | PortfolioManager | LLM syntetiserer alle signaler + regime-kontekst → BUY/SELL/HOLD |
+| 7 | PaperBroker | Simulerer ordre med Nordnet-gebyrer (0.075%, min 25 NOK) og slippage |
+| 8 | Memory | Lagrer handel og læringspunkter i DuckDB |
+| 9 | State | Porteføljetilstand skrives til `reports/portfolio_state.json` |
 
 Neste kjøring laster eksisterende posisjoner og vurderer HOLD/SELL før nye kjøp.
+
+### Makroregime-logikk
+
+`MacroAnalyst` klassifiserer markedet basert på OBX vs. 50d og 200d SMA:
+
+| Regime | Betingelse | Kelly-multiplikator |
+|--------|-----------|---------------------|
+| BULL | OBX over begge SMA | 1.00× |
+| SIDEWAYS | OBX mellom SMA50 og SMA200 | 0.75× |
+| BEAR | OBX under begge SMA | 0.50× |
+
+Regime-konteksten injiseres i LLM-promptet slik at modellen kan ta hensyn
+til markedssituasjonen i sin begrunnelse.
 
 ---
 
@@ -97,7 +148,7 @@ OpenBB Platform v4
   └── FMP provider    → EV/EBITDA, PEG, analytikerkonsensus (krever FMP_API_KEY)
   └── yfinance        → Fallback for alle tickers, alltid tilgjengelig
 
-yfinance (direkte)    → Prisnivå, RSI/MACD, 52-ukers high/low
+yfinance (direkte)    → Prisnivå, RSI/MACD, 52-ukers high/low, OBX-historikk
 ```
 
 FMP gratis tier dekker US-aksjer. Internasjonale tickers (`.OL`) faller
@@ -130,6 +181,8 @@ llm:
 ```
 reports/portfolio_state.json   # Porteføljetilstand (lastes ved neste kjøring)
 reports/logs/agent.log         # Løpende logg
+reports/logs/signal_*.log      # Stdout/stderr fra signal-fase (Task Scheduler)
+reports/logs/fill_*.log        # Stdout/stderr fra fill-fase (Task Scheduler)
 reports/trade_log.json         # Alle handler med LLM-begrunnelse
 reports/learning_log.json      # Hva agenten har lært
 ```
@@ -142,12 +195,13 @@ reports/learning_log.json      # Hva agenten har lært
 agents/
   market_scanner.py      Finn Oslo Børs-kandidater
   technical_analyst.py   RSI, MACD, SMA-analyse
-  fundamental_analyst.py P/E, inntjening, balanse
+  fundamental_analyst.py P/E, inntjening, balanse (OpenBB/FMP + yfinance fallback)
   sentiment_analyst.py   E24/DN nyheter (disabled by default)
-  risk_manager.py        Kelly Criterion, stop-loss, sektorgrenser
-  portfolio_manager.py   LLM-beslutning (BUY/SELL/HOLD)
+  macro_analyst.py       OBX-regime: bull/sideways/bear + Kelly-multiplikator
+  risk_manager.py        Kelly Criterion med regime-skalering, stop-loss, sektorgrenser
+  portfolio_manager.py   LLM-beslutning (BUY/SELL/HOLD) med regime-kontekst
 core/
-  orchestrator.py        Koordinerer alle agenter
+  orchestrator.py        Koordinerer alle agenter, to-fase-arkitektur
   portfolio.py           Porteføljetilstand (immutabel, serialiserbar)
   ask_engine.py          ASK skatteberegning og compliance
   memory.py              DuckDB læringslogg
@@ -156,10 +210,15 @@ data/
   openbb_fundamentals.py OpenBB/FMP-adapter med yfinance-fallback
   openbb_adapter.py      Historiske kurser via OpenBB
 execution/
-  paper_broker.py        Paper trading simulator (save/load tilstand)
+  paper_broker.py        Paper trading simulator med ventende limitordrer
+  ohlc_fill_simulator.py Sjekker om limitordrer ble fylt basert på OHLC
+tasks/
+  signal_phase.ps1       Windows: morgen-kjøring (09:00)
+  fill_phase.ps1         Windows: ettermiddag-kjøring (17:30)
+  register_tasks.ps1     Registrer begge i Windows Task Scheduler (kjør som admin)
 backtest/
   engine.py              Historisk backtesting
-tests/                   191 enhetstester (ingen API-nøkkel nødvendig)
+tests/                   270 enhetstester (ingen API-nøkkel nødvendig)
 ```
 
 ---
@@ -169,7 +228,9 @@ tests/                   191 enhetstester (ingen API-nøkkel nødvendig)
 - [x] **Fase 1–3**: Fundament, agenter, orkestrering
 - [x] **Fase 4**: Backtesting-motor
 - [x] **Fase 4b**: OpenBB/FMP fundamentaldata + porteføljetilstand på tvers av kjøringer
-- [ ] **Fase 5**: Kjør paper trading 30+ dager, evaluer resultater
+- [x] **Fase 3c**: MacroAnalyst + OBX-regime med Kelly-skalering og LLM-kontekst
+- [x] **Fase 4c**: To-fase daglig kjøring (signal + fill) med Windows Task Scheduler
+- [ ] **Fase 5**: Kjør paper trading 30+ dager på Linux/cron, evaluer resultater
 - [ ] **Fase 6**: Live handel via Nordnet eller Saxo API
 
 ---

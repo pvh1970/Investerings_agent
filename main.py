@@ -15,6 +15,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import yaml
 
@@ -151,6 +152,47 @@ def print_status(orchestrator: Orchestrator) -> None:
             )
 
 
+def run_signal_phase(orchestrator: Orchestrator, date: Optional[str] = None) -> None:
+    """Kjør signalfasen: skann markedet og kølegg limitordrer."""
+    from datetime import date as dt_date
+    analysis_date = date or dt_date.today().isoformat()
+    result = orchestrator.run_signal_phase(mode="paper", analysis_date=analysis_date)
+    logger.info(
+        "Signalfase ferdig [%s]: %d kandidater, %d pending ordrer kølagt, %.1fs",
+        analysis_date,
+        result.candidates_scanned,
+        result.orders_executed,
+        result.duration_seconds,
+    )
+    if result.errors:
+        for err in result.errors:
+            logger.warning("  - %s", err)
+    orchestrator.broker.save(STATE_FILE)
+    pending = orchestrator.broker.get_pending_orders()
+    if pending:
+        print(f"\n{len(pending)} ventende limitordrer:")
+        for po in pending:
+            print(f"  {po.action:<4} {po.ticker:<12} {po.shares:.2f} aksjer @ {po.limit_price:.2f} NOK  (utløper {po.expires_date})")
+
+
+def run_fill_phase(orchestrator: Orchestrator, date: Optional[str] = None) -> None:
+    """Kjør fyllfasen: sjekk OHLC og utfør ordrer som ble fylt."""
+    from datetime import date as dt_date
+    trade_date = date or dt_date.today().isoformat()
+    result = orchestrator.run_fill_phase(trade_date=trade_date, mode="paper")
+    logger.info(
+        "Fyllfase ferdig [%s]: %d ordrer utført, %.1fs",
+        trade_date,
+        result.orders_executed,
+        result.duration_seconds,
+    )
+    if result.errors:
+        for err in result.errors:
+            logger.warning("  - %s", err)
+    orchestrator.broker.save(STATE_FILE)
+    print_status(orchestrator)
+
+
 def run_backtest(config: dict) -> None:
     """Kj\u00f8r backtesting mot historiske data."""
     try:
@@ -169,11 +211,16 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Eksempler:
-  python main.py                     # Kj\u00f8r \u00e9n runde
-  python main.py --days 30           # Simuler 30 dager (kj\u00f8rer 30 ganger)
-  python main.py --status            # Vis n\u00e5v\u00e6rende portef\u00f8lje
-  python main.py --backtest          # Kj\u00f8r historisk backtest
+  python main.py                     # Kjør én runde (signal + fill i én operasjon)
+  python main.py --days 30           # Simuler 30 dager (kjører 30 ganger)
+  python main.py --status            # Vis nåværende portefølje
+  python main.py --backtest          # Kjør historisk backtest
   python main.py --config my.yaml    # Bruk alternativ konfigurasjonsfil
+
+To-fase-modus (for automatisk daglig kjøring):
+  python main.py --signal            # Morgen: skann + analyser + kølegg limitordrer
+  python main.py --fill-check        # Ettermiddag: sjekk OHLC og utfør fylte ordrer
+  python main.py --signal --date 2026-04-22   # Spesifiser dato
         """,
     )
     parser.add_argument(
@@ -199,6 +246,18 @@ Eksempler:
     parser.add_argument(
         "--config", default="config/config.yaml",
         help="Sti til konfigurasjonsfil (default: config/config.yaml)",
+    )
+    parser.add_argument(
+        "--signal", action="store_true",
+        help="Kjør signalfasen (skann + analyser + kølegg limitordrer) og lagre tilstand",
+    )
+    parser.add_argument(
+        "--fill-check", action="store_true",
+        help="Kjør fyllfasen (sjekk OHLC mot ventende ordrer, utfør de som ble fylt)",
+    )
+    parser.add_argument(
+        "--date", default=None,
+        help="Dato for signal-/fyllfasen (ISO format YYYY-MM-DD, default: i dag)",
     )
     parser.add_argument(
         "--debug", action="store_true",
@@ -234,6 +293,14 @@ def main() -> None:
 
     if args.status:
         print_status(orchestrator)
+        return
+
+    if args.signal:
+        run_signal_phase(orchestrator, date=args.date)
+        return
+
+    if args.fill_check:
+        run_fill_phase(orchestrator, date=args.date)
         return
 
     try:

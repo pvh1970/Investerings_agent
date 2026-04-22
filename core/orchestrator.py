@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from agents.fundamental_analyst import FundamentalAnalyst, FundamentalSignal
+from agents.macro_analyst import MacroAnalyst, MarketRegime, _neutral_regime
 from agents.market_scanner import MarketScanner, ScannerCandidate
 from agents.portfolio_manager import PortfolioManager, TradeDecision, get_portfolio_manager
 from agents.risk_manager import RiskManager, get_risk_manager
@@ -19,7 +20,8 @@ from agents.technical_analyst import TechnicalAnalyst, TechnicalSignal
 from core.memory import TradingMemory, TradeRecord, create_memory
 from core.portfolio import Portfolio
 from data.market_data import MarketDataClient, get_client
-from execution.paper_broker import PaperBroker, OrderStatus
+from execution.ohlc_fill_simulator import OHLCFillSimulator
+from execution.paper_broker import PaperBroker, PendingOrder, OrderStatus
 from reports.trade_log import TradeLogger
 
 logger = logging.getLogger(__name__)
@@ -76,8 +78,10 @@ class Orchestrator:
         self.tech_analyst = TechnicalAnalyst(data_client=self.data_client)
         self.fund_analyst = FundamentalAnalyst(data_client=self.data_client)
         self.sent_analyst = SentimentAnalyst()
+        self.macro_analyst = MacroAnalyst(data_client=self.data_client)
         self.risk_manager = get_risk_manager(self.config)
         self.portfolio_manager = get_portfolio_manager(self.config)
+        self.fill_simulator = OHLCFillSimulator()
 
         # Portefølje peak-verdi for drawdown-sporing
         self._peak_value = self._start_capital
@@ -116,10 +120,15 @@ class Orchestrator:
                 duration_seconds=round(time.time() - start_time, 1),
             )
 
-        # --- 3. Analyser kandidater ---
+        # --- 3. Makroregime ---
+        candidate_tickers = [c.ticker for c in candidates]
+        market_regime = self._run_macro_analysis(candidate_tickers, timestamp[:10], errors)
+        logger.info("Makroregime: %s | Kelly: %.2fx", market_regime.regime.value, market_regime.kelly_multiplier())
+
+        # --- 4. Analyser kandidater ---
         enriched = self._analyze_candidates(candidates, errors)
 
-        # --- 4. Hent portef\u00f8ljedata ---
+        # --- 5. Hent porteføljedata ---
         portfolio = self.broker.portfolio
         current_value = portfolio.total_value_nok
         self._peak_value = max(self._peak_value, current_value)
@@ -156,6 +165,7 @@ class Orchestrator:
             risk_summary=risk_summary,
             lessons=lessons,
             errors=errors,
+            market_regime=market_regime,
         )
 
         # --- 6. Utfør godkjente handler ---
@@ -179,6 +189,208 @@ class Orchestrator:
             decisions=decisions,
             orders_executed=executed,
             orders_rejected=rejected,
+            portfolio_summary=self.broker.portfolio.summary(),
+            errors=errors,
+            duration_seconds=duration,
+        )
+
+    # ------------------------------------------------------------------
+    # To-fase arkitektur: signal-fase + fill-fase
+    # ------------------------------------------------------------------
+
+    def run_signal_phase(
+        self,
+        mode: str = "paper",
+        analysis_date: Optional[str] = None,
+    ) -> RunResult:
+        """
+        Signal-fase (kjøres én gang per dag, f.eks. 08:00 eller kvelden før).
+
+        Genererer kjøps-/salgs-signaler og legger ventende limitordrer i kø.
+        Ingen umiddelbar handelsutførelse — ordrer venter på fill-sjekk.
+        """
+        from datetime import date, timedelta
+        start_time = time.time()
+        today = analysis_date or date.today().isoformat()
+        next_day = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+        timestamp = datetime.now().isoformat()
+        errors: List[str] = []
+
+        logger.info("=" * 60)
+        logger.info("SIGNAL-FASE — %s", today)
+        logger.info("=" * 60)
+
+        self._check_existing_positions(errors)
+        candidates = self._scan_market(errors)
+
+        if not candidates:
+            logger.warning("Ingen kandidater funnet — avslutter signal-fase")
+            return RunResult(
+                timestamp=timestamp, mode=mode, candidates_scanned=0,
+                decisions=[], orders_executed=0, orders_rejected=0,
+                portfolio_summary=self.broker.portfolio.summary(),
+                errors=errors, duration_seconds=round(time.time() - start_time, 1),
+            )
+
+        candidate_tickers = [c.ticker for c in candidates]
+        market_regime = self._run_macro_analysis(candidate_tickers, today, errors)
+        kelly_mult = market_regime.kelly_multiplier()
+        logger.info("Makroregime: %s | Kelly: %.2fx", market_regime.regime.value, kelly_mult)
+
+        enriched = self._analyze_candidates(candidates, errors)
+
+        portfolio = self.broker.portfolio
+        current_value = portfolio.total_value_nok
+        self._peak_value = max(self._peak_value, current_value)
+        portfolio_summary = portfolio.summary()
+        risk_summary = self.risk_manager.portfolio_risk_summary(
+            portfolio=portfolio,
+            current_prices={t: portfolio.positions[t].current_price_nok for t in portfolio.positions},
+            peak_value=self._peak_value,
+        )
+
+        dd_check = self.risk_manager.check_portfolio_drawdown(current_value, self._peak_value)
+        if dd_check and "STOPP" in dd_check:
+            logger.warning(dd_check)
+            errors.append(dd_check)
+            return RunResult(
+                timestamp=timestamp, mode=mode, candidates_scanned=len(candidates),
+                decisions=[], orders_executed=0, orders_rejected=0,
+                portfolio_summary=portfolio_summary, errors=errors,
+                duration_seconds=round(time.time() - start_time, 1),
+            )
+
+        lessons = self.memory.get_all_lessons()
+        decisions = self._make_decisions(enriched, portfolio_summary, risk_summary, lessons, errors, market_regime)
+
+        queued = self._queue_decisions_as_pending(
+            decisions, portfolio, kelly_mult, today, next_day, errors
+        )
+
+        self._log_run(decisions, 0)
+        duration = round(time.time() - start_time, 1)
+        actionable = len([d for d in decisions if d.action in ("BUY", "SELL")])
+        logger.info(
+            "Signal-fase ferdig: %d beslutninger, %d i kø (%.1fs)",
+            len(decisions), queued, duration,
+        )
+
+        return RunResult(
+            timestamp=timestamp, mode=mode,
+            candidates_scanned=len(candidates),
+            decisions=decisions,
+            orders_executed=0,
+            orders_rejected=actionable - queued,
+            portfolio_summary=self.broker.portfolio.summary(),
+            errors=errors,
+            duration_seconds=duration,
+        )
+
+    def run_fill_phase(
+        self,
+        trade_date: Optional[str] = None,
+        mode: str = "paper",
+    ) -> RunResult:
+        """
+        Fill-fase (kjøres etter børsslutt, f.eks. 17:30).
+
+        Henter OHLC-data for handelsdagen og sjekker om ventende limitordrer
+        ble fylt. Fylt ordrer utføres i porteføljen.
+        """
+        from datetime import date
+        start_time = time.time()
+        today = trade_date or date.today().isoformat()
+        timestamp = datetime.now().isoformat()
+        errors: List[str] = []
+
+        logger.info("=" * 60)
+        logger.info("FILL-FASE — %s", today)
+        logger.info("=" * 60)
+
+        self.broker.expire_pending_orders(today)
+        pending = self.broker.get_pending_orders()
+
+        if not pending:
+            logger.info("Ingen ventende ordrer å sjekke")
+            return RunResult(
+                timestamp=timestamp, mode=mode, candidates_scanned=0,
+                decisions=[], orders_executed=0, orders_rejected=0,
+                portfolio_summary=self.broker.portfolio.summary(),
+                errors=errors, duration_seconds=round(time.time() - start_time, 1),
+            )
+
+        executed = 0
+        not_filled = 0
+
+        for po in pending:
+            ohlc = self.fill_simulator.fetch_day_ohlc(po.ticker, today)
+            if ohlc is None:
+                logger.warning("Ingen OHLC for %s på %s — ordren forblir pending", po.ticker, today)
+                not_filled += 1
+                continue
+
+            if po.action == "BUY":
+                result = self.fill_simulator.check_buy_fill(
+                    po.ticker, today, po.shares, po.limit_price, ohlc
+                )
+                if result.filled:
+                    order = self.broker.buy(
+                        ticker=po.ticker,
+                        amount_nok=po.amount_nok,
+                        price_nok=result.fill_price,
+                        reasoning=f"[Limit fill @ {result.fill_price:.2f}] {po.reasoning}",
+                    )
+                    if order.status == OrderStatus.FILLED:
+                        self.broker.remove_pending_order(po.ticker, "BUY")
+                        self._record_trade_in_memory_from_pending(po, order)
+                        executed += 1
+                        logger.info("BUY fylt: %s @ %.2f NOK", po.ticker, result.fill_price)
+                    else:
+                        errors.append(f"BUY markedsfylt men megler avviste: {po.ticker}")
+                        not_filled += 1
+                else:
+                    logger.debug(
+                        "BUY ikke fylt: %s (limit %.2f, dagets low %.2f)",
+                        po.ticker, po.limit_price, ohlc.get("low", 0),
+                    )
+                    not_filled += 1
+
+            elif po.action == "SELL":
+                result = self.fill_simulator.check_sell_fill(
+                    po.ticker, today, po.shares, po.limit_price, ohlc
+                )
+                if result.filled:
+                    order = self.broker.sell(
+                        ticker=po.ticker,
+                        price_nok=result.fill_price,
+                        reasoning=f"[Limit fill @ {result.fill_price:.2f}] {po.reasoning}",
+                        sell_all=True,
+                    )
+                    if order.status == OrderStatus.FILLED:
+                        self.broker.remove_pending_order(po.ticker, "SELL")
+                        self._record_trade_in_memory_from_pending(po, order)
+                        executed += 1
+                        logger.info("SELL fylt: %s @ %.2f NOK", po.ticker, result.fill_price)
+                    else:
+                        errors.append(f"SELL markedsfylt men megler avviste: {po.ticker}")
+                        not_filled += 1
+                else:
+                    logger.debug(
+                        "SELL ikke fylt: %s (limit %.2f, dagets high %.2f)",
+                        po.ticker, po.limit_price, ohlc.get("high", 0),
+                    )
+                    not_filled += 1
+
+        self._update_peak_prices()
+        duration = round(time.time() - start_time, 1)
+        logger.info("Fill-fase ferdig: %d fylt, %d ikke fylt (%.1fs)", executed, not_filled, duration)
+
+        return RunResult(
+            timestamp=timestamp, mode=mode,
+            candidates_scanned=0,
+            decisions=[],
+            orders_executed=executed,
+            orders_rejected=not_filled,
             portfolio_summary=self.broker.portfolio.summary(),
             errors=errors,
             duration_seconds=duration,
@@ -294,6 +506,7 @@ class Orchestrator:
         risk_summary: dict,
         lessons: List[str],
         errors: List[str],
+        market_regime=None,
     ) -> List[TradeDecision]:
         """La LLM ta beslutninger for alle kandidater."""
         decisions = []
@@ -308,6 +521,7 @@ class Orchestrator:
                     portfolio_summary=portfolio_summary,
                     risk_summary=risk_summary,
                     lessons_learned=lessons,
+                    market_regime=market_regime,
                 )
                 decisions.append(decision)
             except Exception as e:
@@ -442,6 +656,129 @@ class Orchestrator:
             return True
 
         return False
+
+    def _run_macro_analysis(
+        self, candidates: List[str], analysis_date: str, errors: List[str]
+    ) -> MarketRegime:
+        """Kjør makroanalyse — faller tilbake til nøytralt regime ved feil."""
+        try:
+            return self.macro_analyst.analyze(candidates, analysis_date=analysis_date)
+        except Exception as e:
+            errors.append(f"Makroanalyse feil: {str(e)[:80]}")
+            logger.error("Makroanalyse feil: %s", e)
+            return _neutral_regime(analysis_date)
+
+    def _queue_decisions_as_pending(
+        self,
+        decisions: List[TradeDecision],
+        portfolio: Portfolio,
+        kelly_multiplier: float,
+        created_date: str,
+        expires_date: str,
+        errors: List[str],
+    ) -> int:
+        """
+        Konverter LLM-beslutninger til ventende limitordrer.
+
+        BUY: limit = nåværende markedspris (fyller om kursen er handlet i dag)
+        SELL: limit = nåværende markedspris
+
+        Posisjonsstørrelse skaleres med kelly_multiplier fra makroanalysen.
+        """
+        queued = 0
+        for decision in decisions:
+            ticker = decision.ticker
+            try:
+                if decision.action == "BUY":
+                    quote = self.data_client.get_quote(ticker)
+                    if not quote:
+                        errors.append(f"Ingen kurs for {ticker}")
+                        continue
+
+                    risk_assessment = self.risk_manager.assess_buy(
+                        ticker=ticker,
+                        current_price=quote.price,
+                        portfolio=portfolio,
+                        llm_confidence=decision.confidence,
+                        technical_score=0.0,
+                        fundamental_score=0.0,
+                        sentiment_score=0.0,
+                    )
+                    if not risk_assessment.approved:
+                        logger.info("AVVIST kø-kjøp %s: %s", ticker, "; ".join(risk_assessment.reasons))
+                        continue
+
+                    total_value = portfolio.total_value_nok
+                    llm_amount = total_value * (decision.size_pct / 100)
+                    amount = min(llm_amount, risk_assessment.recommended_amount_nok) * kelly_multiplier
+                    amount = max(amount, 0)
+
+                    if amount < 1000:
+                        logger.info("Beløp for lite for kø-kjøp %s: %.0f NOK", ticker, amount)
+                        continue
+
+                    shares = amount / quote.price
+                    pending = PendingOrder(
+                        ticker=ticker,
+                        action="BUY",
+                        shares=round(shares, 4),
+                        limit_price=round(quote.price, 2),
+                        amount_nok=round(amount, 2),
+                        created_date=created_date,
+                        expires_date=expires_date,
+                        reasoning=decision.reasoning[:200],
+                        confidence=decision.confidence,
+                    )
+                    self.broker.add_pending_order(pending)
+                    queued += 1
+
+                elif decision.action == "SELL":
+                    if ticker not in portfolio.positions:
+                        continue
+                    quote = self.data_client.get_quote(ticker)
+                    if not quote:
+                        errors.append(f"Ingen kurs for {ticker} ved kø-salg")
+                        continue
+
+                    pos = portfolio.positions[ticker]
+                    pending = PendingOrder(
+                        ticker=ticker,
+                        action="SELL",
+                        shares=pos.shares,
+                        limit_price=round(quote.price, 2),
+                        amount_nok=round(pos.shares * quote.price, 2),
+                        created_date=created_date,
+                        expires_date=expires_date,
+                        reasoning=decision.reasoning[:200],
+                        confidence=decision.confidence,
+                    )
+                    self.broker.add_pending_order(pending)
+                    queued += 1
+
+            except Exception as e:
+                errors.append(f"Kø-feil for {ticker}: {str(e)[:80]}")
+                logger.error("Kø-feil for %s: %s", ticker, e)
+
+        return queued
+
+    def _record_trade_in_memory_from_pending(self, po: PendingOrder, order) -> None:
+        """Logg en handel som stammer fra en pending ordre."""
+        record = TradeRecord(
+            trade_id=order.order_id,
+            ticker=po.ticker,
+            action=po.action,
+            shares=order.shares,
+            price_nok=order.price_nok,
+            amount_nok=order.total_nok,
+            fee_nok=order.fee_nok,
+            timestamp=order.timestamp.isoformat(),
+            reasoning=po.reasoning[:300],
+            confidence=po.confidence,
+            technical_score=0.0,
+            fundamental_score=0.0,
+            sentiment_score=0.0,
+        )
+        self.memory.record_trade(record)
 
     def _update_peak_prices(self) -> None:
         """Oppdater høyeste priser for trailing stop."""

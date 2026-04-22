@@ -13,18 +13,38 @@ python main.py --days 7           # Simuler 7 dager (ingen pause mellom)
 python main.py --status           # Vis nåværende portefølje (lastet fra disk)
 python main.py --backtest         # Historisk backtesting
 python main.py --debug            # Med debug-logging
+
+# To-fase-modus (speil live trading-arkitektur):
+python main.py --signal           # Morgen: skann + analyser + kølegg limitordrer
+python main.py --fill-check       # Ettermiddag: sjekk OHLC og utfør fylte ordrer
+python main.py --signal --date 2026-04-22   # Spesifiser dato eksplisitt
+```
+
+## Automatisk daglig kjøring (Windows Task Scheduler)
+
+```
+tasks/
+  signal_phase.ps1   — kjøres kl. 09:00 man–fre (signalfasen)
+  fill_phase.ps1     — kjøres kl. 17:30 man–fre (fyllfasen)
+  register_tasks.ps1 — registrerer begge oppgaver i Task Scheduler (kjør én gang som admin)
+```
+
+Sett opp automatisk kjøring:
+```powershell
+# Kjør én gang som administrator:
+powershell -ExecutionPolicy Bypass -File tasks\register_tasks.ps1
 ```
 
 ## Kjøre tester
 
 ```bash
-python -m pytest tests/ -v        # Alle tester (191 stk)
+python -m pytest tests/ -v        # Alle tester (270 stk)
 python -m pytest tests/test_technical_analyst.py -v
 python -m pytest tests/test_paper_broker.py -v
 python -m pytest tests/test_risk_manager.py -v
 ```
 
-Alle 191 tester skal passere. Ingen LLM API-nøkkel nødvendig for tester.
+Alle 270 tester skal passere. Ingen LLM API-nøkkel nødvendig for tester.
 
 ## Konfigurasjon
 

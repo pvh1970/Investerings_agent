@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from agents.macro_analyst import MarketRegime
 from core.ask_engine import ASKEngine, get_engine
 from core.portfolio import Portfolio
 
@@ -87,6 +88,7 @@ class RiskManager:
         technical_score: float = 0.0,
         fundamental_score: float = 0.0,
         sentiment_score: float = 0.0,
+        market_regime: Optional[MarketRegime] = None,
     ) -> RiskAssessment:
         """
         Komplett risikovurdering for et potensielt kjøp.
@@ -167,7 +169,22 @@ class RiskManager:
         )
         reasons.append(f"Kelly-fraksjon: {sizing.kelly_fraction:.1%} → justert: {sizing.capped_fraction:.1%}")
 
-        # 8. Stop-loss-priser
+        # 8. Makroregime-skalering
+        if market_regime is not None:
+            multiplier = market_regime.kelly_multiplier()
+            if multiplier != 1.0:
+                sizing = PositionSizing(
+                    ticker=sizing.ticker,
+                    recommended_amount_nok=sizing.recommended_amount_nok * multiplier,
+                    kelly_fraction=sizing.kelly_fraction,
+                    capped_fraction=sizing.capped_fraction * multiplier,
+                    reason=sizing.reason,
+                )
+                reasons.append(
+                    f"Makroregime {market_regime.regime.value}: Kelly-multiplikator {multiplier:.2f}"
+                )
+
+        # 10. Stop-loss-priser
         stop_loss_price = current_price * (1 - self.stop_loss_pct / 100)
         trailing_stop_price = current_price * (1 - self.trailing_stop_pct / 100)
 

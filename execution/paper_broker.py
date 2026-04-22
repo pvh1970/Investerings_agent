@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from core.portfolio import Portfolio, create_portfolio
 
@@ -43,6 +43,47 @@ class Order:
     realized_gain_nok: float = 0.0
 
 
+@dataclass(frozen=True)
+class PendingOrder:
+    """Ventende limitordre som skal sjekkes mot neste dags OHLC."""
+    ticker: str
+    action: Literal["BUY", "SELL"]
+    shares: float
+    limit_price: float
+    amount_nok: float       # Målbeløp (NOK) for kjøp
+    created_date: str       # ISO dato ordren ble lagt inn
+    expires_date: str       # ISO dato ordren utløper
+    reasoning: str
+    confidence: float
+
+    def to_dict(self) -> dict:
+        return {
+            "ticker": self.ticker,
+            "action": self.action,
+            "shares": self.shares,
+            "limit_price": self.limit_price,
+            "amount_nok": self.amount_nok,
+            "created_date": self.created_date,
+            "expires_date": self.expires_date,
+            "reasoning": self.reasoning,
+            "confidence": self.confidence,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PendingOrder":
+        return cls(
+            ticker=d["ticker"],
+            action=d["action"],
+            shares=d["shares"],
+            limit_price=d["limit_price"],
+            amount_nok=d["amount_nok"],
+            created_date=d["created_date"],
+            expires_date=d["expires_date"],
+            reasoning=d["reasoning"],
+            confidence=d["confidence"],
+        )
+
+
 @dataclass
 class BrokerConfig:
     name: str = "nordnet"
@@ -66,6 +107,7 @@ class PaperBroker:
         self.portfolio: Portfolio = create_portfolio(start_capital_nok)
         self.order_history: List[Order] = []
         self.portfolio_history: List[dict] = []
+        self.pending_orders: List[PendingOrder] = []
         self._order_counter = 0
         self._snapshot_portfolio()
 
@@ -235,6 +277,44 @@ class PaperBroker:
         return order
 
     # ------------------------------------------------------------------
+    # Ventende ordrer (to-fase-arkitektur)
+    # ------------------------------------------------------------------
+
+    def add_pending_order(self, order: PendingOrder) -> None:
+        """Legg til ventende limitordre. Erstatter eksisterende for samme ticker+action."""
+        self.pending_orders = [
+            o for o in self.pending_orders
+            if not (o.ticker == order.ticker and o.action == order.action)
+        ]
+        self.pending_orders.append(order)
+        logger.info(
+            "Pending ordre lagt til: %s %s @ %.2f (utløper %s)",
+            order.action, order.ticker, order.limit_price, order.expires_date,
+        )
+
+    def remove_pending_order(self, ticker: str, action: str) -> bool:
+        """Fjern ventende ordre for ticker+action. Returnerer True hvis fjernet."""
+        before = len(self.pending_orders)
+        self.pending_orders = [
+            o for o in self.pending_orders
+            if not (o.ticker == ticker and o.action == action)
+        ]
+        return len(self.pending_orders) < before
+
+    def get_pending_orders(self) -> List[PendingOrder]:
+        """Returner kopi av alle ventende ordrer."""
+        return list(self.pending_orders)
+
+    def expire_pending_orders(self, as_of_date: str) -> int:
+        """Fjern ordrer som har utløpt. Returnerer antall fjernet."""
+        before = len(self.pending_orders)
+        self.pending_orders = [o for o in self.pending_orders if o.expires_date >= as_of_date]
+        expired = before - len(self.pending_orders)
+        if expired:
+            logger.info("%d utløpte pending ordrer fjernet", expired)
+        return expired
+
+    # ------------------------------------------------------------------
     # Prisopdatering
     # ------------------------------------------------------------------
 
@@ -337,6 +417,7 @@ class PaperBroker:
             "saved_at": datetime.now().isoformat(),
             "portfolio": self.portfolio.to_dict(),
             "order_counter": self._order_counter,
+            "pending_orders": [o.to_dict() for o in self.pending_orders],
         }
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -354,6 +435,9 @@ class PaperBroker:
                 state = json.load(f)
             self.portfolio = Portfolio.from_dict(state["portfolio"])
             self._order_counter = state.get("order_counter", 0)
+            self.pending_orders = [
+                PendingOrder.from_dict(d) for d in state.get("pending_orders", [])
+            ]
             self._snapshot_portfolio()
             logger.info(
                 "Porteføljetilstand lastet fra %s (%d posisjoner, %.0f NOK kontant)",

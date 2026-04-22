@@ -10,9 +10,28 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from agents.macro_analyst import MarketRegime
 
 logger = logging.getLogger(__name__)
+
+_REGIME_GUIDANCE: Dict[str, str] = {
+    "bull": (
+        "Markedet er i BULL-regime (OBX over begge glidende gjennomsnitt). "
+        "Trend er din venn — vurder å kjøpe på tilbakegang og hold vinnere lenger."
+    ),
+    "sideways": (
+        "Markedet er i SIDEWAYS-regime (OBX mellom 50d og 200d SMA). "
+        "Vær selektiv: foretrekk defensiv eksponering og sett strengere krav til konfidens."
+    ),
+    "bear": (
+        "Markedet er i BEAR-regime (OBX under begge glidende gjennomsnitt). "
+        "Kapitalvern prioriteres: unngå nye kjøp med lav konfidens, "
+        "vurder å redusere eksisterende posisjoner og hold høy kontantandel."
+    ),
+}
 
 
 @dataclass
@@ -157,6 +176,7 @@ Svar KUN med gyldig JSON i dette formatet:
         portfolio_summary: dict,
         risk_summary: dict,
         lessons_learned: Optional[List[str]] = None,
+        market_regime: Optional["MarketRegime"] = None,
     ) -> TradeDecision:
         """
         Tar en handlebeslutning for en gitt aksje.
@@ -173,6 +193,7 @@ Svar KUN med gyldig JSON i dette formatet:
             portfolio_summary=portfolio_summary,
             risk_summary=risk_summary,
             lessons_learned=lessons_learned or [],
+            market_regime=market_regime,
         )
 
         try:
@@ -199,6 +220,7 @@ Svar KUN med gyldig JSON i dette formatet:
         portfolio_summary: dict,
         risk_summary: dict,
         lessons_learned: Optional[List[str]] = None,
+        market_regime: Optional["MarketRegime"] = None,
     ) -> List[TradeDecision]:
         """Analyser en liste med kandidater og ta beslutninger for alle."""
         decisions = []
@@ -213,6 +235,7 @@ Svar KUN med gyldig JSON i dette formatet:
                     portfolio_summary=portfolio_summary,
                     risk_summary=risk_summary,
                     lessons_learned=lessons_learned,
+                    market_regime=market_regime,
                 )
                 decisions.append(decision)
             except Exception as e:
@@ -233,6 +256,7 @@ Svar KUN med gyldig JSON i dette formatet:
         portfolio_summary: dict,
         risk_summary: dict,
         lessons_learned: List[str],
+        market_regime: Optional["MarketRegime"] = None,
     ) -> str:
         parts = [
             f"## Analyse: {ticker} — Nåværende kurs: {current_price:.2f} NOK",
@@ -252,6 +276,15 @@ Svar KUN med gyldig JSON i dette formatet:
             "### Risikoprofil",
             json.dumps(risk_summary, ensure_ascii=False, indent=2),
         ]
+
+        if market_regime is not None:
+            parts += [
+                "",
+                "### Makroregime (OBX-markedsstatus)",
+                market_regime.summary(),
+                "",
+                _REGIME_GUIDANCE[market_regime.regime.value],
+            ]
 
         if lessons_learned:
             parts += [
