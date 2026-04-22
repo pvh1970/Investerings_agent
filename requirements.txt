@@ -1,0 +1,42 @@
+# Markedsdata — OpenBB som abstraksjonslag + yfinance
+openbb>=4.3.0
+openbb-yfinance>=4.3.0
+openbb-fmp>=4.3.0
+yfinance>=0.2.36
+pandas>=2.1.0
+numpy>=1.26.0
+
+# Teknisk analyse
+ta>=0.11.0
+
+# LLM og agent-orkestrering
+langchain>=0.2.0
+langchain-core>=0.2.0
+langgraph>=0.1.0
+langchain-openai>=0.1.0
+langchain-google-genai>=1.0.0
+langchain-mistralai>=0.1.0
+openai>=1.30.0
+google-genai>=1.0.0
+mistralai>=0.4.0
+
+# Database
+duckdb>=0.10.0
+
+# Nyhets- og sentimentanalyse
+praw>=7.7.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+lxml>=5.1.0
+
+# Konfigurasjon
+pyyaml>=6.0.1
+python-dotenv>=1.0.0
+
+# Utvikling og testing
+pytest>=8.1.0
+pytest-cov>=5.0.0
+
+# Rapportering
+rich>=13.7.0
+tabulate>=0.9.0

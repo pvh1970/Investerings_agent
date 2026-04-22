@@ -1,0 +1,113 @@
+# ============================================================
+# Investeringsagent - Konfigurasjon
+# ============================================================
+# Kopier .env.example til .env og fyll inn API-nøkler.
+# Ikke commit .env til versjonskontroll!
+
+# --- LLM-konfigurasjon ---
+llm:
+  provider: "gemini"          # gemini | openai | mistral | anthropic
+  model:
+    gemini: "gemini-3.1-flash-lite-preview"  # Google Gemini (gratis tier)
+    openai: "gpt-4o-mini"            # OpenAI (billigste GPT-4 klasse)
+    mistral: "mistral-small-latest"  # Mistral (gratis tier)
+    anthropic: "claude-sonnet-4-6"   # Claude (betalt)
+  temperature: 0.1            # Lav temperatur for konsistente beslutninger
+  max_tokens: 2000
+
+# --- Portef\u00f8lje og kapital ---
+portfolio:
+  start_capital_nok: 100000   # Virtuell startkapital (NOK)
+  max_positions: 15           # Maks antall posisjoner samtidig
+  min_position_pct: 3.0       # Min posisjonsstørrelse (% av portef\u00f8lje)
+  max_position_pct: 20.0      # Max posisjonsstørrelse (% av portef\u00f8lje)
+  cash_reserve_pct: 5.0       # Hold alltid X% i kontanter
+  rebalance_threshold: 5.0    # Rebalansér når avvik > X% fra m\u00e5l
+
+# --- Risikostyring ---
+risk:
+  max_portfolio_drawdown_pct: 20.0  # Stopp handler ved X% portef\u00f8ljetap
+  stop_loss_pct: 10.0               # Stop-loss per posisjon (%)
+  trailing_stop_pct: 8.0            # Trailing stop (%)
+  max_sector_concentration: 35.0    # Maks eksponering per sektor (%)
+  min_confidence_to_buy: 0.65       # LLM m\u00e5 ha > X% confidence for kj\u00f8p
+
+# --- Megler og gebyrer ---
+broker:
+  name: "nordnet"             # nordnet | saxo | ibkr
+  fee_pct: 0.00075            # 0.075% for Nordnet
+  min_fee_nok: 25.0           # Minimum gebyr (NOK)
+  # saxo: 0.0008, min 10 NOK
+
+# --- ASK-konto regler ---
+ask:
+  annual_limit_nok: 174200    # Innskuddsgrense 2026
+  withdrawal_tax_rate: 0.3784 # Uttaksskatt
+  risk_free_rate: 0.040       # Norges Bank rente (for skjermingsfradrag ~4%)
+  eea_only: true              # Kun EEA-domisil\u00e9rte verdipapirer
+
+# --- Markedsdata ---
+data:
+  primary: "openbb"           # Abstraksjonslag over yfinance + FMP
+  openbb_provider: "yfinance" # OpenBB provider: yfinance | fmp | tiingo
+  fallback: "yfinance"                  # Reservedatakilde (krever API-n\u00f8kkel)
+  history_years: 3            # \u00c5r med historisk data ved oppstart
+  update_interval_minutes: 60 # Oppdateringsfrekvens for priser
+
+# --- Fundamentaldata (Fase 2) ---
+fundamentals:
+  provider: "fmp"             # fmp (rik data, krever FMP_API_KEY i .env) | yfinance (gratis)
+  cache_hours: 6              # Timer mellom henting av fundamentaldata
+
+# --- Oslo B\u00f8rs screening ---
+scanner:
+  min_market_cap_mnok: 500    # Minimum markedsverdi (mill. NOK)
+  min_avg_daily_volume_nok: 1000000  # Min daglig omsetning (NOK)
+  max_candidates: 30          # Maks antall kandidater til analyse
+
+# --- Kj\u00f8rings-modus ---
+mode:
+  paper_trading: true         # true = paper trading, false = live
+  run_hour: 8                 # Kj\u00f8r kl. 08:00 (etter markedsåpning)
+  backtest_start: "2020-01-01"
+  backtest_end: "2024-12-31"
+
+# --- Rapportering ---
+reports:
+  log_dir: "reports/logs"
+  trade_log: "reports/trade_log.json"
+  portfolio_log: "reports/portfolio_history.json"
+  learning_log: "reports/learning_log.json"
+  console_output: true
+  rich_tables: true           # Pene tabeller i terminalen
+
+# --- Sentiment-analyse ---
+sentiment:
+  enabled: false
+  sources:
+    - "e24"                   # E24 Børs nyheter
+    - "dn"                    # Dagens N\u00e6ringsliv
+    - "reddit"                # Reddit (krever PRAW API)
+  reddit:
+    subreddits:
+      - "norge"
+      - "personalfinancenorway"
+      - "investing"
+    post_limit: 25            # Antall posts å analysere per subreddit
+
+# --- Sektor-mapping (Oslo Børs + Norden + Europa) ---
+sectors:
+  # Oslo Børs
+  energy: ["EQNR.OL", "AKRBP.OL", "VAR.OL", "TGS.OL"]
+  shipping: ["FRO.OL", "HAFNI.OL", "BWLPG.OL", "MPCC.OL"]
+  seafood: ["MOWI.OL", "SALM.OL", "LSG.OL", "BAKKA.OL"]
+  financials: ["DNB.OL", "STB.OL", "GJF.OL"]
+  telecom: ["TEL.OL", "SINCH.ST"]
+  industrials: ["NHY.OL", "SUBC.OL", "SCATC.OL", "KOG.OL", "YAR.OL", "VOLV-B.ST", "SAND.ST", "SIE.DE", "AIR.PA", "SAF.PA", "SU.PA", "SWEC-B.ST"]
+  technology: ["ATEA.OL", "BOUV.OL", "NOD.OL", "TOM.OL", "HEXA-B.ST", "SAP.DE", "ASML.AS", "IFX.DE", "ADYEN.AS", "STMPA.PA"]
+  gaming: ["EVO.ST", "BETS-B.ST"]
+  pharma_health: ["NOVO-B.CO"]
+  consumer: ["ORK.OL", "MC.PA", "OR.PA", "RMS.PA", "KNEBV.HE"]
+  logistics: ["DSV.CO"]
+  renewable: ["VWS.CO", "SCATC.OL", "NESTE.HE", "TTE.PA"]
+  etf: ["EUNL.DE", "IS3N.DE"]

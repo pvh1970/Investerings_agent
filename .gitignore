@@ -1,0 +1,23 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Runtime-data (ikke kildekode)
+reports/logs/
+reports/*.json
+*.db
+*.duckdb
+
+# Verktøy
+.ruff_cache/
+.pytest_cache/
+.vscode/
+.claude/
